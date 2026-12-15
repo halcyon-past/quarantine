@@ -302,6 +302,67 @@ Design rules:
 
 ---
 
+## Architecture & Guarantees
+
+### Execution Path
+
+```mermaid
+flowchart TD
+    A[Item] --> B["@quarantine wrapper"]
+    B --> C{Known bad?}
+    C -->|Yes| D[Return SKIPPED]
+    C -->|No| E["Run target(*args, **kwargs)"]
+    E -->|Success| F[Reset streak & return result]
+    E -->|Exception| G{Retries left?}
+    G -->|Yes| H[Exponential backoff + jitter] --> E
+    G -->|No| I{Quarantinable?}
+    I -->|No| J[Re-raise original exception]
+    I -->|Yes| K[Redact secrets & serialize]
+    K --> L["Stage in .tmp-* / write temp file"]
+    L --> M["flush() + os.fsync()"]
+    M --> N["Atomic commit: os.replace() / os.rename()"]
+    N --> O["DLQ (Local / S3 / GCS / Azure / Unity Catalog / Redis)"]
+    O --> P{Consecutive failures >= halt_after?}
+    P -->|Yes| Q[Raise SystemicFailure]
+    P -->|No| R[Return QUARANTINED]
+```
+
+### Why Atomic Disk Rename (`temp -> os.replace` / `os.rename`)
+
+`quarantine` never writes directly to a committed record path or appends to a shared log file. Instead, it stages every record in a hidden temporary directory (`.tmp-*`), writes and `fsync`s each file (`meta.json` via `tempfile.mkstemp` → `flush()` → `os.fsync()` → `os.replace()`), and commits the record directory with `os.rename()`.
+
+On POSIX filesystems, `rename()` / `os.replace()` within the same directory is an **atomic metadata operation**:
+- If the process is killed (`SIGKILL`), loses power, or the disk fills up (`ENOSPC`) mid-write, the target record directory either **exists completely** or **does not exist at all**.
+- You never end up with a half-written, truncated, or corrupted DLQ record—nor do concurrent threads/processes ever observe a partial write.
+- Any orphaned `.tmp-*` staging directories left behind by a hard crash are invisible to readers and cleaned up automatically by `quarantine reindex`.
+
+*(On object-store backends like S3, GCS, Azure, and Unity Catalog, `meta.json` is uploaded **last** as the commit point, so readers ignore any prefix without it.)*
+
+### Failure Modes & Contract
+
+`quarantine` is built around one core invariant: **never silently lose a failure.** When the DLQ backend itself fails, the contract is **fail loud (raise), never silently drop, and never silently fall back**:
+
+| Failure Mode | Behavior |
+|---|---|
+| **Disk full / permission error** (local store) | Cleans up the `.tmp-*` staging directory and raises `StorageError` (chained from `OSError`). Nothing is dropped or half-written. |
+| **Remote backend unreachable / timeout** (S3, GCS, Azure, Unity Catalog, Redis) | Raises `StorageError`. It **does not** silently fall back to local disk or drop the record—if your configured DLQ is down, you find out immediately. |
+| **DLQ capacity reached** (`max_items`) | Raises `QuarantineFull` chained from the original exception (`raise QuarantineFull(...) from exc`). |
+| **Systemic outage** (`halt_after` streak) | Persists the triggering record first, then raises `SystemicFailure`. |
+| **`index.json` cache write fails** | Emits a warning and continues. `index.json` is an expendable cache; the record directory is the source of truth and `index.json` rebuilds on demand. |
+| **Alert hook fails** (`on_quarantine`) | Emits a warning and continues so a broken Slack/Sentry webhook does not kill the batch run. |
+
+### Architecture Decision Records (ADRs)
+
+Deep-dive design trade-offs live in [`docs/adr/`](docs/adr/README.md) (and [`docs/on-disk-format.md`](docs/on-disk-format.md)):
+
+- [ADR 0001 — Rename-based atomicity (temp-dir + rename vs. locks)](docs/adr/0001-rename-based-atomicity.md)
+- [ADR 0002 — Directory per record vs. JSONL / SQLite](docs/adr/0002-directory-per-record.md)
+- [ADR 0003 — Pickle-first serialization with lossy fallback chain](docs/adr/0003-pickle-first-serialization.md)
+- [ADR 0004 — Zero runtime dependencies (stdlib vs. Pydantic/third-party)](docs/adr/0004-zero-runtime-dependencies.md)
+- [ADR 0005 — Stateless poison detection](docs/adr/0005-stateless-poison-detection.md)
+- [ADR 0006 — Hooks, not embedded servers](docs/adr/0006-hooks-not-servers.md)
+- [ADR 0007 — Commit point for object-store backends](docs/adr/0007-object-store-commit-point.md)
+
 ---
 
 ## Command-line reference
